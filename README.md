@@ -35,7 +35,7 @@ and a deploy from another machine, or from CI, lands on the same job.
 | | |
 |---|---|
 | `deadbeat login` | store a personal access token |
-| `deadbeat logout` | forget it |
+| `deadbeat logout` | forget the local copy of it |
 | `deadbeat whoami` | show whose token is stored |
 | `deadbeat init` | create `deadbeat.json` in this directory |
 | `deadbeat deploy` | create or update the job, `--run` to run it after |
@@ -56,19 +56,25 @@ and a deploy from another machine, or from CI, lands on the same job.
 {
   "name": "daily-digest",
   "entry": "main.py",
-  "requirements": "requirements.txt",
-  "timeout_seconds": 120,
   "schedule": "0 9 * * *",
   "job_id": "written on first deploy"
 }
 ```
 
-Only `name` and `entry` are needed. Leave `timeout_seconds` out to take the
-platform default, `requirements` out if the script has no dependencies, and
-`schedule` out for a job you only run by hand.
+Only `name` and `entry` are needed. Add `schedule` for a job that should run
+on its own, and `timeout_seconds` to override the platform default when the
+job is first created.
+
+A `requirements.txt` sitting next to the script is picked up automatically,
+so there is nothing to declare. Set `"requirements"` only to point at a file
+with a different name.
 
 **This file is meant to be committed.** The job id is not a credential:
 nothing can be done with it without a token.
+
+Deploy is declarative, so `name` and the script are re-asserted from this
+file every time. If you rename the job in the dashboard, the next deploy from
+here will rename it back.
 
 ## Environment variables
 
@@ -79,7 +85,10 @@ secret back out, including this tool.
 That shapes two things worth knowing:
 
 - `env set` adds to the set rather than replacing it, so you can add one
-  secret without having the others to hand.
+  secret without having the others to hand. It prints the full list of keys
+  afterwards, because it reads then writes and cannot be made atomic: a key
+  added from the dashboard in between would be lost, and seeing the list is
+  how you would notice.
 - `deploy` never touches environment variables. Updating a script cannot wipe
   the secrets it needs.
 
@@ -88,24 +97,46 @@ That shapes two things worth knowing:
 Mint one in your dashboard settings. It is shown once, because only a hash of
 it is stored.
 
-`deadbeat login` writes it to `~/.config/deadbeat/credentials.json`, mode
-`0600`. For CI, set `DEADBEAT_TOKEN` instead and skip `login` entirely: the
-environment variable takes precedence over the stored file, so a developer's
-own token can never be picked up by a shared runner.
+`deadbeat login` prompts for it without echoing and writes it to
+`~/.config/deadbeat/credentials.json`, mode `0600`. There is deliberately no
+`--token` flag: that would put a credential in `argv`, where `ps` and your
+shell history can both read it.
 
-Revoke a token from the same place you minted it. Revocation is immediate.
+For CI, set `DEADBEAT_TOKEN` and skip `login` entirely. The environment
+variable takes precedence over the stored file, so a developer's own token
+can never be picked up by a shared runner.
+
+`logout` forgets the local copy. It does not revoke anything; revoke from the
+same place you minted it, where it takes effect immediately.
 
 ## Exit codes
 
-`deadbeat run` and `deadbeat logs -f` exit `0` only if the run succeeded, and
-`1` if it failed, timed out, or errored. So this works:
+| | |
+|---|---|
+| `0` | it worked |
+| `1` | the run failed, or the command was refused |
+| `124` | `--wait` elapsed and the run was still going |
+| `130` | interrupted |
+
+`deadbeat run` and `deadbeat logs -f` exit `0` only if the run succeeded, so
+this works:
 
 ```
 deadbeat run || echo "that did not work"
 ```
 
-Everything else exits `0` on success, `1` on any refusal, and `130` on
-interrupt.
+`124` is separate on purpose, so a script can tell "I stopped waiting" apart
+from "it failed" without parsing output. Hitting it does not stop the run.
+A transient `5xx` partway through a watch is retried rather than reported as
+a failure, since the usual cause is the API restarting.
+
+## Pointing it somewhere else
+
+`DEADBEAT_API_URL` overrides the API base, for developing against a local
+backend. It must be `https`, or `http` on `localhost`: anything else is
+refused rather than defaulted, because an environment variable that can
+redirect a bearer token to an arbitrary host in cleartext is not a
+convenience.
 
 ## Not here yet
 
@@ -115,6 +146,8 @@ interrupt.
   already has
 - tailing output while a run is still producing it, rather than reading the
   captured tail once it finishes
+- `deadbeat runs -n` trims what is shown, not what is fetched: the API
+  returns the most recent 100 and takes no limit
 
 ## License
 

@@ -1,0 +1,57 @@
+name: publish
+
+# Publishing happens on a tag, never on a push to main, so cutting a release
+# is a deliberate act with a name attached.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install build twine
+
+      # The tag and the version in pyproject.toml must agree. PyPI will never
+      # let a version number be reused, so a mismatch here is a release that
+      # cannot be taken back and cannot be corrected under the same number.
+      - name: the tag must match the version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version=$(python -c "import tomllib,pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['version'])")
+          if [ "$tag" != "$version" ]; then
+            echo "tag $tag does not match pyproject version $version" >&2
+            exit 1
+          fi
+
+      # Tested before it is built, not after it is published.
+      - run: pip install -e . pytest && pytest -q
+      - run: python -m build
+      - run: twine check dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    # Trusted publishing: PyPI verifies a short-lived OIDC token from this
+    # exact repository, workflow and environment. No API token exists to
+    # leak, rotate, or paste into a terminal.
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

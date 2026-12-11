@@ -66,15 +66,27 @@ def load_token() -> str | None:
 
 
 def save_token(token: str) -> Path:
-    """Write 0600 inside a 0700 directory, and create both that way rather
-    than fixing the mode afterwards: a file that is briefly world-readable
-    on a shared machine is still a file that was world-readable."""
+    """Write the token 0600, inside a directory this creates 0700.
+
+    The file is opened through os.open so the restrictive mode applies at
+    creation: a file that is briefly world-readable on a shared machine is
+    still a file that was world-readable.
+
+    An existing directory is left exactly as it is. The earlier version
+    chmod'd it, which was wrong twice over. DEADBEAT_CONFIG_DIR can name any
+    directory, so `DEADBEAT_CONFIG_DIR=$HOME` meant chmod 0700 on a home
+    directory, and the comment claimed a guarantee the mkdir-then-chmod
+    sequence did not provide anyway.
+    """
     directory = config_dir()
-    directory.mkdir(parents=True, exist_ok=True)
-    os.chmod(directory, stat.S_IRWXU)
+    if not directory.exists():
+        # mode on mkdir is applied at creation and masked by umask, so the
+        # explicit chmod below covers a umask that would have widened it.
+        directory.mkdir(parents=True, exist_ok=True, mode=stat.S_IRWXU)
+        if directory.exists():
+            os.chmod(directory, stat.S_IRWXU)
 
     path = credentials_path()
-    # Opened through os.open so the restrictive mode applies at creation.
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, stat.S_IRUSR | stat.S_IWUSR)
     with os.fdopen(fd, "w") as handle:
         json.dump({"token": token.strip()}, handle)

@@ -73,3 +73,79 @@ def test_an_empty_script_is_refused(tmp_path):
     path, data = project.load(tmp_path)
     with pytest.raises(project.ProjectError):
         project.read_entry(path, data)
+
+
+# --------------------------------------------------------------------------
+# deadbeat.json arrives from every repository anyone clones
+
+
+def test_an_absolute_entry_path_is_refused(tmp_path):
+    """`Path("/project") / "/etc/passwd"` is `/etc/passwd` in pathlib. Without
+    a containment check a cloned repo could name any file on the machine and
+    have deploy upload it as the script."""
+    (tmp_path / project.FILENAME).write_text(json.dumps({"entry": "/etc/passwd"}))
+    path, data = project.load(tmp_path)
+    with pytest.raises(project.ProjectError) as caught:
+        project.read_entry(path, data)
+    assert "relative" in str(caught.value)
+
+
+def test_an_entry_path_climbing_out_is_refused(tmp_path):
+    outside = tmp_path.parent / "outside.py"
+    outside.write_text("print('not yours')\n")
+    inner = tmp_path / "project"
+    inner.mkdir()
+    (inner / project.FILENAME).write_text(json.dumps({"entry": "../outside.py"}))
+    path, data = project.load(inner)
+    with pytest.raises(project.ProjectError) as caught:
+        project.read_entry(path, data)
+    assert "outside the project" in str(caught.value)
+
+
+def test_a_symlink_pointing_out_of_the_project_is_refused(tmp_path):
+    """resolve() runs before the containment check for exactly this."""
+    secret = tmp_path / "secret.py"
+    secret.write_text("print('secret')\n")
+    inner = tmp_path / "project"
+    inner.mkdir()
+    (inner / "main.py").symlink_to(secret)
+    (inner / project.FILENAME).write_text(json.dumps({"entry": "main.py"}))
+    path, data = project.load(inner)
+    with pytest.raises(project.ProjectError):
+        project.read_entry(path, data)
+
+
+def test_a_requirements_path_climbing_out_is_refused(tmp_path):
+    inner = tmp_path / "project"
+    inner.mkdir()
+    (inner / "main.py").write_text("print(1)\n")
+    (inner / project.FILENAME).write_text(
+        json.dumps({"entry": "main.py", "requirements": "../../etc/hosts"})
+    )
+    path, data = project.load(inner)
+    with pytest.raises(project.ProjectError):
+        project.read_entry(path, data)
+
+
+def test_a_nested_entry_inside_the_project_is_fine(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "job.py").write_text("print('nested')\n")
+    (tmp_path / project.FILENAME).write_text(json.dumps({"entry": "src/job.py"}))
+    path, data = project.load(tmp_path)
+    script, _ = project.read_entry(path, data)
+    assert script == "print('nested')\n"
+
+
+def test_requirements_are_picked_up_from_disk_without_being_named(tmp_path):
+    write(tmp_path, {"entry": "main.py"})
+    (tmp_path / "requirements.txt").write_text("httpx\n")
+    path, data = project.load(tmp_path)
+    _, requirements = project.read_entry(path, data)
+    assert requirements == "httpx\n"
+
+
+def test_a_non_string_entry_is_refused_rather_than_crashing(tmp_path):
+    (tmp_path / project.FILENAME).write_text(json.dumps({"entry": 42}))
+    path, data = project.load(tmp_path)
+    with pytest.raises(project.ProjectError):
+        project.read_entry(path, data)

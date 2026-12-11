@@ -22,11 +22,7 @@ DEFAULT_BASE_URL = "https://api.deadbeat.dev"
 # does not look like a hung CLI. Run polling passes its own value.
 DEFAULT_TIMEOUT_SECONDS = 30
 
-
-def base_url() -> str:
-    """Where to send requests. Overridable so the CLI can be pointed at a
-    local backend during development without a rebuild."""
-    return os.environ.get("DEADBEAT_API_URL", DEFAULT_BASE_URL).rstrip("/")
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
 
 
 class ApiError(Exception):
@@ -46,7 +42,73 @@ class ApiError(Exception):
 
 
 class NetworkError(Exception):
-    """The request never got an answer: DNS, TLS, refused connection, timeout."""
+    """The request never got an answer, or got an answer that was not ours:
+    DNS, TLS, refused connection, timeout, a captive portal's HTML."""
+
+
+class ConfigError(Exception):
+    """The CLI was pointed somewhere it refuses to send a credential."""
+
+
+def base_url() -> str:
+    """Where to send requests, and a refusal rather than a default if that
+    place is not safe to send a bearer token to.
+
+    DEADBEAT_API_URL exists so the CLI can be pointed at a local backend
+    during development. Unvalidated it is a credential redirect: anything
+    that can set an environment variable, which includes a .envrc, a
+    Makefile, a compose file or a CI config in a repository you cloned, could
+    send your token to a host of its choosing in cleartext. So plain http is
+    allowed only for loopback, where there is no network to read it off.
+    """
+    raw = os.environ.get("DEADBEAT_API_URL")
+    if not raw:
+        return DEFAULT_BASE_URL
+
+    url = raw.strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme == "https":
+        return url
+    if parsed.scheme == "http" and parsed.hostname in _LOOPBACK_HOSTS:
+        return url
+    raise ConfigError(
+        f"DEADBEAT_API_URL is set to {raw!r}, which this will not send a token to. "
+        "it must be https, or http on localhost"
+    )
+
+
+def seg(value: str) -> str:
+    """Escape a value going into a URL path.
+
+    Job ids come out of deadbeat.json and run ids come off the command line,
+    so neither is ours. Unescaped, `--run ../jobs/abc` reaches a different
+    endpoint than the one the command names.
+    """
+    return urllib.parse.quote(str(value), safe="")
+
+
+class _NoCrossHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse a redirect that changes host.
+
+    urllib copies request headers onto the redirected request, Authorization
+    included, so a 302 to another origin hands over the bearer token.
+    requests and httpx strip credentials on a host change; urllib does not,
+    and this is the price of having no dependencies. Same-host redirects are
+    still followed, since those are ordinary.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_host = urllib.parse.urlsplit(req.full_url).netloc
+        new_host = urllib.parse.urlsplit(newurl).netloc
+        if old_host != new_host:
+            raise NetworkError(
+                f"{old_host} tried to redirect to {new_host}. "
+                "not following that with a token attached"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = urllib.request.build_opener(_NoCrossHostRedirect)
 
 
 def request(
@@ -58,7 +120,8 @@ def request(
     params: dict[str, Any] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
 ) -> Any:
-    url = base_url() + path
+    root = base_url()
+    url = root + path
     if params:
         clean = {k: v for k, v in params.items() if v is not None}
         if clean:
@@ -80,17 +143,31 @@ def request(
         req.add_header("Authorization", f"Bearer {token}")
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        with _opener.open(req, timeout=timeout) as response:
             raw = response.read()
             if response.status == 204 or not raw:
                 return None
-            return json.loads(raw)
+            try:
+                return json.loads(raw)
+            except ValueError:
+                # A 200 carrying something that is not ours. A captive portal
+                # and a CDN interstitial both do exactly this, and a raw
+                # JSONDecodeError traceback tells nobody what happened.
+                raise NetworkError(
+                    f"{root} answered with something that is not json. "
+                    "if you are behind a proxy or a captive portal, that is the "
+                    "likely reason"
+                ) from None
     except urllib.error.HTTPError as exc:
         raise ApiError(exc.code, _message_from(exc)) from None
     except urllib.error.URLError as exc:
-        raise NetworkError(f"could not reach {base_url()}: {exc.reason}") from None
+        # A NetworkError raised inside the redirect handler surfaces wrapped
+        # in a URLError, so it has to be unwrapped rather than relabelled.
+        if isinstance(exc.reason, NetworkError):
+            raise exc.reason from None
+        raise NetworkError(f"could not reach {root}: {exc.reason}") from None
     except TimeoutError:
-        raise NetworkError(f"{base_url()} did not answer in {timeout:g}s") from None
+        raise NetworkError(f"{root} did not answer in {timeout:g}s") from None
 
 
 def _message_from(exc: urllib.error.HTTPError) -> str:
